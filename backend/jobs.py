@@ -11,6 +11,7 @@ subprocess ปลอดภัยกว่า
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import threading
@@ -347,6 +348,14 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
                         f"-var-file={varfile.name}"], lab=lab, log=log)
                 _set_phase(job_id, "extend")
                 _extend_filesystem(lab, target, log)
+            elif kind == "extend_fs":
+                target = cfg["_resize_user"]
+                _set_phase(job_id, "apply")
+                log.write(f"ขยาย filesystem ของ {target} ให้เต็ม disk (และติด SSM role ถ้ายังไม่มี)\n")
+                _tfrun(["apply", "-auto-approve", "-input=false",
+                        f"-var-file={varfile.name}"], lab=lab, log=log)
+                _set_phase(job_id, "extend")
+                _extend_filesystem(lab, target, log)
             elif kind == "remove_user":
                 target = cfg["_remove_user"]
                 _set_phase(job_id, "destroy")
@@ -409,7 +418,7 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
         # refresh/export ไม่ได้แก้อะไรบน AWS — ล้มแล้ว lab ยังใช้งานได้ตามเดิม
         # อย่าไปปั๊ม error ทับสถานะที่ยังดีอยู่
         # add_users ล้มก็ไม่กระทบเครื่องเดิม — lab ยังใช้ต่อได้
-        if kind not in ("refresh", "export", "add_users", "remove_user", "resize_disk"):
+        if kind not in ("refresh", "export", "add_users", "remove_user", "resize_disk", "extend_fs"):
             db.set_lab_status(lab, "error")
         with open(log_path, "a", encoding="utf-8") as log:
             log.write(f"\n[job] ล้มเหลว: {msg}\n")
@@ -440,7 +449,65 @@ if [ "$(findmnt -no FSTYPE /)" = xfs ]; then sudo xfs_growfs /; else sudo resize
 df -h / | tail -1"""
 GROW_WINDOWS_PS = ("Resize-Partition -DriveLetter C -Size "
                    "(Get-PartitionSupportedSize -DriveLetter C).SizeMax")
+# Update-HostStorageCache: ให้ Windows เห็นขนาด disk ใหม่ก่อน — ไม่งั้น SizeMax ยังเป็นขนาดเดิม
+GROW_WINDOWS_SSM = r"""Update-HostStorageCache
+$max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+$cur = (Get-Partition -DriveLetter C).Size
+if ($max -gt ($cur + 1MB)) { Resize-Partition -DriveLetter C -Size $max }
+'C: {0:N1} GB, free {1:N1} GB' -f ((Get-Partition -DriveLetter C).Size/1GB), ((Get-PSDrive C).Free/1GB)"""
 SSH_TIMEOUT = 60
+# รอไม่นาน: เครื่องที่ได้ role ตอนสร้างจะ Online ภายในไม่กี่นาที ส่วนเครื่องเก่าที่เพิ่งติด role
+# อาจใช้เวลาเป็นสิบนาที — ไม่คุ้มให้ผู้ใช้นั่งรอ บอกคำสั่งให้รันเองแทน
+SSM_ONLINE_TIMEOUT = 3 * 60
+SSM_POLL = 15
+
+
+def _aws_cli_json(args, env, timeout=60):
+    from . import accounts, tlstrust
+    res = subprocess.run([accounts._aws_cli(), *args, "--output", "json"],
+                         capture_output=True, text=True, timeout=timeout, env=tlstrust.cli_env(env))
+    if res.returncode != 0:
+        raise JobFailure((res.stderr or res.stdout).strip()[-300:])
+    return json.loads(res.stdout or "{}")
+
+
+def _ssm_powershell(instance_id, script, log):
+    """รัน PowerShell ในเครื่องผ่าน SSM Run Command — คืน stdout หรือ raise JobFailure"""
+    env = aws.terraform_env()
+    env.pop("AWS_PROFILE", None)
+    deadline = time.time() + SSM_ONLINE_TIMEOUT
+    log.write("รอเครื่องลงทะเบียนกับ SSM")
+    log.flush()
+    while True:
+        info = _aws_cli_json(["ssm", "describe-instance-information", "--filters",
+                              f"Key=InstanceIds,Values={instance_id}"], env)
+        items = info.get("InstanceInformationList", [])
+        if items and items[0].get("PingStatus") == "Online":
+            log.write(" — พร้อม\n")
+            break
+        if time.time() > deadline:
+            raise JobFailure("เครื่องยังไม่พร้อมรับคำสั่งจาก SSM")
+        log.write(".")
+        log.flush()
+        time.sleep(SSM_POLL)
+    params = json.dumps({"commands": script.splitlines()})
+    cmd = _aws_cli_json(["ssm", "send-command", "--instance-ids", instance_id,
+                         "--document-name", "AWS-RunPowerShellScript",
+                         "--parameters", params, "--comment", "labctl extend C:"], env)
+    command_id = cmd["Command"]["CommandId"]
+    for _ in range(40):
+        time.sleep(SSM_POLL)
+        try:
+            inv = _aws_cli_json(["ssm", "get-command-invocation", "--command-id", command_id,
+                                 "--instance-id", instance_id], env)
+        except JobFailure:
+            continue          # invocation ยังไม่ถูกสร้าง
+        status = inv.get("Status")
+        if status == "Success":
+            return inv.get("StandardOutputContent", "").strip()
+        if status in ("Failed", "Cancelled", "TimedOut"):
+            raise JobFailure(inv.get("StandardErrorContent", "").strip()[-300:] or status)
+    raise JobFailure("คำสั่ง SSM ไม่เสร็จภายในเวลา")
 
 
 def _extend_filesystem(lab, user, log):
@@ -452,8 +519,13 @@ def _extend_filesystem(lab, user, log):
         log.write("อ่านข้อมูลเครื่องไม่ได้ — ข้ามการขยาย filesystem\n")
         return
     if vm["is_windows"]:
-        log.write("Windows: ขยาย drive C: เองในเครื่อง — เปิด PowerShell (Run as Administrator) แล้วรัน\n"
-                  f"  {GROW_WINDOWS_PS}\n(หรือ Disk Management → คลิกขวา C: → Extend Volume)\n")
+        try:
+            out = _ssm_powershell(vm["instance_id"], GROW_WINDOWS_SSM, log)
+            log.write(f"ขยาย drive C: แล้ว: {out.splitlines()[-1] if out else 'เสร็จ'}\n")
+        except (JobFailure, OSError, subprocess.SubprocessError, ValueError) as e:
+            log.write(f"ขยาย drive C: อัตโนมัติไม่สำเร็จ ({e})\n"
+                      "→ เข้าเครื่องแล้วเปิด PowerShell (Run as Administrator) รัน\n"
+                      f"  {GROW_WINDOWS_PS}\n(หรือ Disk Management → คลิกขวา C: → Extend Volume)\n")
         return
     key = labctl.KEYS_DIR / lab / f"{user}.pem"
     cmd = ["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",

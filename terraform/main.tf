@@ -211,6 +211,34 @@ resource "tls_private_key" "user" {
   rsa_bits  = 4096
 }
 
+# ---------------------------------------------------------------------------
+# SSM — ให้ labctl สั่งงานในเครื่องได้โดยไม่ต้องเปิดพอร์ตขาเข้า (เช่นขยาย drive C:
+# ของ Windows หลังขยาย disk) · role นี้มีสิทธิ์แค่ให้ SSM agent ลงทะเบียนและรับคำสั่ง
+# ---------------------------------------------------------------------------
+data "aws_partition" "current" {}
+
+resource "aws_iam_role" "ssm" {
+  name = "${var.lab_name}-ssm"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ssm" {
+  role       = aws_iam_role.ssm.name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "ssm" {
+  name = "${var.lab_name}-ssm"
+  role = aws_iam_role.ssm.name
+}
+
 resource "aws_key_pair" "user" {
   for_each = toset(var.users)
 
@@ -227,6 +255,7 @@ resource "aws_instance" "lab" {
   subnet_id              = aws_subnet.public.id
   vpc_security_group_ids = [aws_security_group.lab.id]
   key_name               = aws_key_pair.user[each.key].key_name
+  iam_instance_profile   = aws_iam_instance_profile.ssm.name
   get_password_data      = local.user_os[each.key].is_windows
 
   # OS ที่ต้องแปลงตอนบูต (เช่น Kali) ใช้สคริปต์ของตัวเอง — ไม่งั้นใช้สคริปต์ของ lab ถ้าเข้ากับ OS

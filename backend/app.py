@@ -1081,6 +1081,16 @@ def api_resize_disk(lab_name: str, user: str, body: DiskBody):
     return {"job_id": job_id, "lab_name": lab_name, "user": user, "size_gb": body.size_gb}
 
 
+@app.post("/api/labs/{lab_name}/users/{user}/disk/extend", status_code=202)
+def api_extend_fs(lab_name: str, user: str):
+    """disk บน AWS ใหญ่แล้วแต่ใน OS ยังเท่าเดิม (เช่น Windows C:) — สั่งขยายในเครื่องอีกรอบ"""
+    cfg = _prepared_cfg(lab_name)
+    if user not in cfg.get("users", []):
+        raise HTTPException(404, f"ไม่มีผู้เรียนชื่อ '{user}' ใน lab นี้")
+    job_id = jobs.enqueue("extend_fs", {**cfg, "_resize_user": user})
+    return {"job_id": job_id, "lab_name": lab_name, "user": user}
+
+
 @app.delete("/api/labs/{lab_name}/users/{user}", status_code=202)
 def api_remove_user(lab_name: str, user: str):
     """ลบเครื่องของผู้เรียนคนเดียว — terraform for_each ลบเฉพาะ resource ของคนนั้น"""

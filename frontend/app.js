@@ -633,7 +633,8 @@ function Wizard({ aws, onAws }) {
     users: pre?.users || ['user01'], customNames: !!pre?.users,
     allowed_cidr: pre?.allowed_cidr || '',
     os: pre?.os || 'windows-2025',
-    instance_type: pre?.instance_type || '', root_volume_gb: '', extra_open_ports: '',
+    instance_type: pre?.instance_type || '', extra_open_ports: '',
+    root_volume_gb: pre?.root_volume_gb ? String(pre.root_volume_gb) : '',
     ttl_hours: pre?.ttl_hours != null ? String(pre.ttl_hours) : '8',
     custom_ami: pre?.custom_ami || '', custom_username: pre?.custom_username || 'Administrator',
     custom_is_windows: pre?.custom_is_windows ?? true, use_spot: !!pre?.use_spot,
@@ -653,6 +654,12 @@ function Wizard({ aws, onAws }) {
   const isWin = (effOS || '').startsWith('windows') || (source === 'ami' && form.custom_is_windows);
   const effType = form.instance_type || meta?.instance_type || (isWin ? 't3.medium' : 't3.small');
   const hourly = HOURLY[effType] || 0;
+  // Windows ใช้ disk เยอะ (update + temp) — 30 GB เต็มเร็ว จึงเริ่มที่ 50
+  const defaultDisk = meta?.root_volume_gb || (isWin ? 50 : 30);
+  const diskGb = form.root_volume_gb === '' ? defaultDisk : parseInt(form.root_volume_gb, 10);
+  const minDisk = isWin ? 30 : 8;          // AMI ของ Windows มี snapshot 30 GB — เล็กกว่านี้ AWS ไม่ยอม
+  const diskOk = Number.isInteger(diskGb) && diskGb >= minDisk && diskGb <= MAX_DISK_GB;
+  const diskMonthly = diskOk ? diskGb * 0.0968 : 0;
   // เครื่อง instructor เป็น Kali เสมอ — แยกจากรายชื่อผู้เรียน จะได้ไม่หายตอนกดเปลี่ยนจำนวน
   const learners = form.users.filter(u => u !== 'instructor');
   const n = learners.length + (form.instructorKali ? 1 : 0);
@@ -667,6 +674,7 @@ function Wizard({ aws, onAws }) {
     source === 'product' && !product && 'เลือก product preset',
     source === 'product' && product && !requiredOk && 'กรอกข้อมูล product ที่จำเป็นในส่วนขั้นสูง',
     !amiOk && 'ใส่ AMI ID (ami-xxxxxxxx) และ username',
+    !diskOk && `ขนาด disk ต้องอยู่ระหว่าง ${minDisk}-${MAX_DISK_GB} GB`,
   ].filter(Boolean);
 
   const setCount = (c) => setForm({ ...form, users: userNames(Math.min(MAX_USERS, Math.max(1, c || 1))), customNames: false });
@@ -699,7 +707,7 @@ function Wizard({ aws, onAws }) {
     else if (guide.mode === 'pick' && guide.path) body.lab_guide = guide.path;
     if (form.instance_type) body.instance_type = form.instance_type;
     else if (source === 'os') body.instance_type = effType;
-    if (form.root_volume_gb) body.root_volume_gb = parseInt(form.root_volume_gb, 10);
+    body.root_volume_gb = diskGb;
     if (form.extra_open_ports.trim()) {
       body.extra_open_ports = form.extra_open_ports.split(',')
         .map(x => parseInt(x.trim(), 10)).filter(x => !isNaN(x));
@@ -782,6 +790,20 @@ function Wizard({ aws, onAws }) {
                 ${form.instructorKali && html`<span class="tag" style="background:var(--rail); color:var(--rail-ink)">instructor · Kali</span>`}
               </div>
             </div>
+            <div style="margin-top:20px">
+              <div class="flabel">Disk ต่อเครื่อง <span class="opt">— ขยายทีหลังได้จากหน้า lab แต่ลดไม่ได้</span></div>
+              <div class="btn-row">
+                ${[30, 50, 100, 200].map(g => html`<button key=${g} type="button"
+                  class="btn ${diskGb === g ? 'primary' : 'ghost'} small"
+                  onClick=${() => setForm({ ...form, root_volume_gb: String(g) })}>${g} GB</button>`)}
+                <input type="number" min=${minDisk} max=${MAX_DISK_GB} aria-label="ขนาด disk (GB)" style="width:110px"
+                  value=${form.root_volume_gb === '' ? defaultDisk : form.root_volume_gb}
+                  onInput=${(e) => setForm({ ...form, root_volume_gb: e.target.value })} />
+                <span class="muted" style="font-size:13px">GB${diskOk ? ` · ≈ $${diskMonthly.toFixed(2)}/เดือน/เครื่อง` : ''}</span>
+              </div>
+              ${!diskOk && html`<div class="help bad">ต้องอยู่ระหว่าง ${minDisk}-${MAX_DISK_GB} GB${isWin ? ' (Windows ขั้นต่ำ 30 GB)' : ''}</div>`}
+              ${diskOk && isWin && diskGb < 40 && html`<div class="help">Windows ใช้พื้นที่ ~25 GB ตั้งแต่แรก — แนะนำอย่างน้อย 50 GB</div>`}
+            </div>
             <label class="checkbox" style="margin-top:16px">
               <input type="checkbox" checked=${form.instructorKali}
                 onChange=${(e) => setForm({ ...form, instructorKali: e.target.checked })} />
@@ -812,8 +834,6 @@ function Wizard({ aws, onAws }) {
                 <div class="row">
                   <div class="field"><label for="it">Instance type</label>
                     <input id="it" class="mono" type="text" value=${form.instance_type} onInput=${set('instance_type')} placeholder=${effType} /></div>
-                  <div class="field"><label for="disk">Disk (GB)</label>
-                    <input id="disk" type="number" value=${form.root_volume_gb} onInput=${set('root_volume_gb')} placeholder=${meta?.root_volume_gb || 30} /></div>
                   <div class="field"><label for="rg">Region</label>
                     <input id="rg" class="mono" type="text" value=${form.region} onInput=${set('region')} /></div>
                 </div>
@@ -851,6 +871,7 @@ function Wizard({ aws, onAws }) {
               <div><span class="k">เครื่อง</span><span class="v">${learners.length} × ${machineLabel}</span></div>
               ${form.instructorKali && html`<div><span class="k">Instructor</span><span class="v">1 × Kali Linux</span></div>`}
               <div><span class="k">ขนาด</span><span class="v mono">${effType}</span></div>
+              <div><span class="k">Disk</span><span class="v">${diskOk ? `${diskGb} GB ต่อเครื่อง` : '—'}</span></div>
               <div><span class="k">ลบอัตโนมัติ</span><span class="v">${ttlNum > 0 ? `${form.ttl_hours} ชม. (~$${(hourly * n * ttlNum).toFixed(2)})` : 'ปิด'}</span></div>
             </div>
             <${ErrBox} err=${err} />
@@ -911,6 +932,7 @@ const PHASES = {
   reset: [['reset', 'สร้างเครื่องของผู้เรียนใหม่'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
   export: [['export', 'สร้าง handout + zip ใหม่'], ['done', 'เสร็จสิ้น']],
   retire_account: [['done', 'destroy lab ครบ → sign out SSO → ลบโปรไฟล์']],
+  extend_fs: [['apply', 'ตรวจ/ติด SSM role'], ['extend', 'ขยาย filesystem ในเครื่อง'], ['done', 'เสร็จสิ้น']],
   resize_disk: [['apply', 'ขยาย disk บน AWS'], ['extend', 'ขยาย filesystem ในเครื่อง'], ['done', 'เสร็จสิ้น']],
   remove_user: [['destroy', 'ลบเครื่องบน AWS'], ['cleanup', 'ลบ key/handout ของเครื่องนี้'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
   add_users: [['apply', 'สร้างเครื่องที่เพิ่มบน AWS'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
@@ -1289,9 +1311,17 @@ function DiskModal({ labName, machine, onClose }) {
     } catch (e) { setErr(e.message); setBusy(false); }
   }
 
+  async function extendOnly() {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api(`/labs/${labName}/users/${machine.user}/disk/extend`, { method: 'POST' });
+      nav(`/job/${r.job_id}?lab=${labName}`);
+    } catch (e) { setErr(e.message); setBusy(false); }
+  }
+
   return html`
     <div class="modal-overlay" onClick=${(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dk-title">
+      <div class="modal" style="width:480px" role="dialog" aria-modal="true" aria-labelledby="dk-title">
         <div id="dk-title" class="modal-title">ขยาย disk ของ <span class="mono">${machine.user}</span></div>
         <div class="modal-sub">ตอนนี้ ${current} GB · ขยายได้ทันทีโดยไม่ reboot ข้อมูลไม่หาย</div>
 
@@ -1309,11 +1339,13 @@ function DiskModal({ labName, machine, onClose }) {
           ${valid && html`+${extra} GB ≈ $${(extra * 0.0968).toFixed(2)}/เดือน (gp3 ap-southeast-1) · `}
           ลดขนาดกลับไม่ได้ และ AWS ให้แก้ได้ครั้งเดียวทุก 6 ชั่วโมง
           ${machine.is_windows
-            ? html`<br />Windows: เสร็จแล้วต้องขยาย drive C: ในเครื่องเอง — ดูคำสั่งในหน้า job`
+            ? html`<br />Windows: labctl จะขยาย drive C: ให้ผ่าน AWS Systems Manager (ครั้งแรกอาจรอ ~5-15 นาที)`
             : html`<br />Linux: labctl จะ SSH เข้าไปขยาย filesystem ให้เอง`}
         </div>
         <${ErrBox} err=${err} />
         <div class="modal-actions">
+          <button class="btn ghost small" style="margin-right:auto" disabled=${busy} onClick=${extendOnly}
+            title="ใช้เมื่อ disk บน AWS ขยายแล้วแต่ใน OS ยังเห็นขนาดเดิม">ขยายใน OS อีกครั้ง</button>
           <button class="btn ghost" disabled=${busy} onClick=${onClose}>ยกเลิก</button>
           <button class="btn primary" disabled=${busy || !valid} onClick=${submit}>
             ${busy ? 'กำลังเริ่ม…' : `ขยายเป็น ${valid ? size : '—'} GB`}</button>
