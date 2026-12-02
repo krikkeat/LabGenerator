@@ -40,6 +40,30 @@ apt-get "${APT_OPTS[@]}" full-upgrade || {
 apt-get "${APT_OPTS[@]}" install kali-linux-headless
 apt-get -y autoremove
 
+# network: Debian ตั้ง NIC ด้วย ifupdown ตามชื่อ ens5 แต่ kernel ของ Kali อาจตั้งชื่อเป็น eth0
+# แล้ว Kali ยังเพิ่ม systemd-networkd มาอีกตัว — reboot แล้ว NIC ไม่ได้ IP (เข้าเครื่องไม่ได้เลย)
+# ใช้ networkd ตัวเดียว DHCP ทุก NIC ไม่สนชื่อ แล้วปิด ifupdown
+mkdir -p /etc/systemd/network
+cat > /etc/systemd/network/10-ec2-dhcp.network <<'EOF'
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+UseHostname=no
+EOF
+systemctl enable systemd-networkd
+systemctl disable networking.service 2>/dev/null || true
+rm -f /etc/network/interfaces.d/50-cloud-init
+# ไม่ให้ cloud-init เขียน config ของ ifupdown ทับในการบูตครั้งถัดไป
+echo "network: {config: disabled}" > /etc/cloud/cloud.cfg.d/99-labctl-network.cfg
+# รอ network ไม่เกิน 30 วินาที (ค่าเดิมไม่จำกัด — บูตช้า 2 นาทีถ้า NIC ไม่ขึ้น)
+mkdir -p /etc/systemd/system/systemd-networkd-wait-online.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=30\n' \
+  > /etc/systemd/system/systemd-networkd-wait-online.service.d/override.conf
+
 # บอกผู้ใช้ตอน SSH เข้ามาว่าเครื่องพร้อมแล้ว
 cat > /etc/motd <<'EOF'
 Kali Linux (kali-rolling) — สร้างโดย labctl จาก Debian 12

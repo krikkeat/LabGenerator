@@ -45,8 +45,20 @@ async function api(path, opts = {}) {
 // ราคาโดยประมาณ ap-southeast-1 on-demand (ตรงกับตารางใน README)
 const HOURLY = {
   't3.micro': 0.0132, 't3.small': 0.0264, 't3.medium': 0.0528,
-  't3.large': 0.1056, 't3.xlarge': 0.2112,
+  't3.large': 0.1056, 't3.xlarge': 0.2112, 't3.2xlarge': 0.4224,
+  'm7i.large': 0.1197, 'm7i.xlarge': 0.2394, 'm7i.2xlarge': 0.4788,
+  'r7i.large': 0.1575, 'r7i.xlarge': 0.3150,
 };
+
+// ขนาดที่เลือกได้บนหน้า lab — t3 สำหรับงานทั่วไป, m7i แรงคงที่, r7i แรมเยอะ (เช่นรัน AI local)
+const VM_SIZES = [
+  { type: 't3.small', cpu: 2, ram: 2 }, { type: 't3.medium', cpu: 2, ram: 4 },
+  { type: 't3.large', cpu: 2, ram: 8 }, { type: 't3.xlarge', cpu: 4, ram: 16 },
+  { type: 't3.2xlarge', cpu: 8, ram: 32 }, { type: 'm7i.xlarge', cpu: 4, ram: 16 },
+  { type: 'm7i.2xlarge', cpu: 8, ram: 32 }, { type: 'r7i.large', cpu: 2, ram: 16 },
+  { type: 'r7i.xlarge', cpu: 4, ram: 32 },
+];
+const sizeInfo = (t) => VM_SIZES.find(x => x.type === t);
 
 const OS_LABELS = {
   'amazon-linux-2023': 'Amazon Linux 2023', 'amazon-linux-2': 'Amazon Linux 2',
@@ -791,6 +803,20 @@ function Wizard({ aws, onAws }) {
               </div>
             </div>
             <div style="margin-top:20px">
+              <div class="flabel">CPU / RAM ต่อเครื่อง <span class="opt">— เปลี่ยนทีหลังได้จากหน้า lab (เครื่องรีสตาร์ท)</span></div>
+              <div class="os-grid" role="radiogroup" aria-label="CPU / RAM ต่อเครื่อง">
+                ${VM_SIZES.map(z => html`
+                  <button key=${z.type} type="button" class="os-opt custom" role="radio"
+                    aria-checked=${effType === z.type} aria-pressed=${effType === z.type}
+                    onClick=${() => setForm({ ...form, instance_type: z.type })}>
+                    <span class="n">${z.cpu} vCPU · ${z.ram} GB</span>
+                    <span class="m"><span class="mono">${z.type}</span> · $${(HOURLY[z.type] || 0).toFixed(3)}/ชม.</span>
+                  </button>`)}
+              </div>
+              ${isWin && (sizeInfo(effType)?.ram || 99) < 4 && html`<div class="help">Windows แนะนำ RAM อย่างน้อย 4 GB</div>`}
+              ${!sizeInfo(effType) && html`<div class="help">ใช้ <span class="mono">${effType}</span> ตาม product preset</div>`}
+            </div>
+            <div style="margin-top:20px">
               <div class="flabel">Disk ต่อเครื่อง <span class="opt">— ขยายทีหลังได้จากหน้า lab แต่ลดไม่ได้</span></div>
               <div class="btn-row">
                 ${[30, 50, 100, 200].map(g => html`<button key=${g} type="button"
@@ -832,8 +858,6 @@ function Wizard({ aws, onAws }) {
               <div style="margin-top:14px">
                 <${UserEditor} users=${form.users} onChange=${(users) => setForm({ ...form, users, customNames: true })} />
                 <div class="row">
-                  <div class="field"><label for="it">Instance type</label>
-                    <input id="it" class="mono" type="text" value=${form.instance_type} onInput=${set('instance_type')} placeholder=${effType} /></div>
                   <div class="field"><label for="rg">Region</label>
                     <input id="rg" class="mono" type="text" value=${form.region} onInput=${set('region')} /></div>
                 </div>
@@ -933,6 +957,7 @@ const PHASES = {
   export: [['export', 'สร้าง handout + zip ใหม่'], ['done', 'เสร็จสิ้น']],
   retire_account: [['done', 'destroy lab ครบ → sign out SSO → ลบโปรไฟล์']],
   extend_fs: [['apply', 'ตรวจ/ติด SSM role'], ['extend', 'ขยาย filesystem ในเครื่อง'], ['done', 'เสร็จสิ้น']],
+  resize_vm: [['apply', 'ปิด → เปลี่ยนขนาด → เปิดเครื่อง'], ['export', 'อ่าน IP ใหม่ + สร้าง handout'], ['done', 'เสร็จสิ้น']],
   resize_disk: [['apply', 'ขยาย disk บน AWS'], ['extend', 'ขยาย filesystem ในเครื่อง'], ['done', 'เสร็จสิ้น']],
   remove_user: [['destroy', 'ลบเครื่องบน AWS'], ['cleanup', 'ลบ key/handout ของเครื่องนี้'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
   add_users: [['apply', 'สร้างเครื่องที่เพิ่มบน AWS'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
@@ -987,9 +1012,9 @@ function JobView({ jobId, labName }) {
     <div class="screen" style="max-width:920px">
       <h1 class="page-title" style="margin-bottom:16px">
         ${done ? (failed ? 'งานล้มเหลว' : kind === 'destroy' ? 'ลบเสร็จแล้ว'
-            : kind === 'resize_disk' ? 'ขยาย disk เสร็จแล้ว' : kind === 'retire_account' ? 'ลบ account เสร็จแล้ว' : kind === 'remove_user' ? 'ลบเครื่องเสร็จแล้ว' : kind === 'add_users' ? 'เพิ่มเครื่องเสร็จแล้ว'
+            : kind === 'resize_vm' ? 'เปลี่ยนขนาดเครื่องเสร็จแล้ว' : kind === 'resize_disk' ? 'ขยาย disk เสร็จแล้ว' : kind === 'retire_account' ? 'ลบ account เสร็จแล้ว' : kind === 'remove_user' ? 'ลบเครื่องเสร็จแล้ว' : kind === 'add_users' ? 'เพิ่มเครื่องเสร็จแล้ว'
             : kind === 'export' ? 'สร้าง handout ใหม่เสร็จแล้ว' : 'สร้างเสร็จแล้ว')
-          : kind === 'destroy' ? 'กำลังลบ' : kind === 'resize_disk' ? 'กำลังขยาย disk' : kind === 'retire_account' ? 'กำลังลบ account' : kind === 'remove_user' ? 'กำลังลบเครื่อง'
+          : kind === 'destroy' ? 'กำลังลบ' : kind === 'resize_vm' ? 'กำลังเปลี่ยนขนาดเครื่อง' : kind === 'resize_disk' ? 'กำลังขยาย disk' : kind === 'retire_account' ? 'กำลังลบ account' : kind === 'remove_user' ? 'กำลังลบเครื่อง'
           : kind === 'add_users' ? 'กำลังเพิ่มเครื่อง' : kind === 'refresh' ? 'กำลัง refresh'
           : kind === 'export' ? 'กำลังสร้าง handout ใหม่' : 'กำลังสร้าง'}
         ${' '}<span class="mono muted" style="font:500 14px var(--mono)">${labName}</span></h1>
@@ -1354,6 +1379,58 @@ function DiskModal({ labName, machine, onClose }) {
     </div>`;
 }
 
+function SizeModal({ labName, machine, onClose }) {
+  const current = machine.instance_type;
+  const [pick, setPick] = useState(VM_SIZES.find(x => x.type !== current && x.ram >= 16)?.type || 't3.xlarge');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape' && !busy) onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
+
+  async function submit() {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api(`/labs/${labName}/users/${machine.user}/size`, {
+        method: 'POST', body: JSON.stringify({ instance_type: pick }) });
+      nav(`/job/${r.job_id}?lab=${labName}`);
+    } catch (e) { setErr(e.message); setBusy(false); }
+  }
+
+  return html`
+    <div class="modal-overlay" onClick=${(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <div class="modal" style="width:520px" role="dialog" aria-modal="true" aria-labelledby="sz-title">
+        <div id="sz-title" class="modal-title">เปลี่ยนขนาดเครื่อง <span class="mono">${machine.user}</span></div>
+        <div class="modal-sub">ตอนนี้ <span class="mono">${current || '—'}</span>${sizeInfo(current)
+          ? ` · ${sizeInfo(current).cpu} vCPU · ${sizeInfo(current).ram} GB RAM` : ''}</div>
+        <div class="kv-rows" role="radiogroup" aria-label="ขนาดเครื่อง">
+          ${VM_SIZES.map(z => html`
+            <label key=${z.type} class="kv-row" style="cursor:pointer; opacity:${z.type === current ? .5 : 1}">
+              <input type="radio" name="vmsize" value=${z.type} checked=${pick === z.type}
+                disabled=${z.type === current} onChange=${() => setPick(z.type)}
+                style="width:auto; min-height:0; accent-color:var(--accent)" />
+              <span class="v" style="width:110px; flex:none">${z.type}</span>
+              <span class="v sans" style="flex:1">${z.cpu} vCPU · ${z.ram} GB RAM${z.type === current ? ' · ปัจจุบัน' : ''}</span>
+              <span class="v" style="color:var(--ink-dim)">$${(HOURLY[z.type] || 0).toFixed(3)}/ชม.</span>
+            </label>`)}
+        </div>
+        <div class="modal-note">
+          AWS จะปิดเครื่อง → เปลี่ยนขนาด → เปิดใหม่ (~2-3 นาที) · ข้อมูลในเครื่องไม่หาย ·
+          <b>IP จะเปลี่ยน</b> — handout ใหม่สร้างให้อัตโนมัติ · รัน AI model ใหญ่ควรมี RAM ≥ 16 GB
+        </div>
+        <${ErrBox} err=${err} />
+        <div class="modal-actions">
+          <button class="btn ghost" disabled=${busy} onClick=${onClose}>ยกเลิก</button>
+          <button class="btn primary" disabled=${busy || !pick || pick === current} onClick=${submit}>
+            ${busy ? 'กำลังเริ่ม…' : `เปลี่ยนเป็น ${pick}`}</button>
+        </div>
+      </div>
+    </div>`;
+}
+
 function RemoveUserModal({ labName, machine, onClose }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -1402,6 +1479,7 @@ function Dashboard({ labName }) {
   const [reach, setReach] = useState({});
   const [reachBusy, setReachBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [sizing, setSizing] = useState(null);
   const [resizing, setResizing] = useState(null);
   const [removing, setRemoving] = useState(null);
 
@@ -1411,17 +1489,39 @@ function Dashboard({ labName }) {
   }, [labName]);
   useEffect(load, [load]);
 
+  // ระหว่างเครื่องเปลี่ยนสถานะ (เปิด/ปิด/รีสตาร์ท) โหลดซ้ำทุก 5 วินาทีจนนิ่ง
+  const transitional = !!lab && lab.machines.some(m => ['pending', 'stopping', 'shutting-down', 'rebooting'].includes(m.state));
+  useEffect(() => {
+    if (!transitional) return undefined;
+    const t = setTimeout(load, 5000);
+    return () => clearTimeout(t);
+  }, [lab, transitional, load]);
+
+  const [powerAsk, setPowerAsk] = useState(null);   // {scope:'one'|'all', machine?, action}
+  async function doPower({ scope, machine, action }) {
+    const url = scope === 'all' ? `/labs/${labName}/power` : `/labs/${labName}/users/${machine.user}/power`;
+    const r = await api(url, { method: 'POST', body: JSON.stringify({ action }) });
+    const verb = { reboot: 'สั่งรีสตาร์ท', stop: 'สั่งปิดเครื่อง', start: 'สั่งเปิดเครื่อง' }[action];
+    setNotice(`${verb}${scope === 'all' ? 'ทุกเครื่อง' : ` ${machine.user}`} แล้ว${r.note ? ` — ${r.note}` : ''}`);
+    // EC2 ตอบสถานะใหม่ทันที (pending/stopping) — แสดงเลย แล้ว polling ด้านบนจะตามต่อ
+    const ids = Object.fromEntries((r.instances || []).map(i => [i.instance_id, i.current]));
+    setLab(l => ({ ...l, machines: l.machines.map(m => ids[m.instance_id] ? { ...m, state: ids[m.instance_id] } : m) }));
+    setTimeout(load, 3000);
+  }
+
+
   // guide ที่อัปโหลดให้ lab นี้โดยเฉพาะ — ตัวเดียวที่เสนอให้ลบพร้อม lab ได้
   // guide ที่อัปโหลดให้ lab นี้โดยเฉพาะ (md หรือ pdf) — ต้องเป็น boolean เสมอ
   // เพราะค่านี้ถูกส่งไป backend ตรง ๆ: null && x ได้ null แล้ว backend ตอบ 422
   const ownGuide = !!guidePath && [`lab-guides/${labName}-custom.md`,
     `lab-guides/${labName}-custom.pdf`].includes(guidePath);
 
-  function copyIp(m) {
-    try { navigator.clipboard.writeText(m.public_ip); } catch (e) { /* noop */ }
-    setCopied(c => ({ ...c, [m.user]: true }));
-    setTimeout(() => setCopied(c => ({ ...c, [m.user]: false })), 1600);
+  function copyText(key, text) {
+    try { navigator.clipboard.writeText(text); } catch (e) { /* noop */ }
+    setCopied(c => ({ ...c, [key]: true }));
+    setTimeout(() => setCopied(c => ({ ...c, [key]: false })), 1600);
   }
+  const copyIp = (m) => copyText(m.user, m.public_ip);
 
   // ตรวจว่าพอร์ต SSH/RDP เปิดรับแล้วหรือยัง — รู้ก่อนเริ่มคลาสว่าเครื่องไหนยังไม่พร้อม
   async function checkReach() {
@@ -1512,6 +1612,11 @@ function Dashboard({ labName }) {
           <button class="btn ghost small" onClick=${doRefresh} disabled=${busyJob}><${Icon} name="refresh" />Refresh</button>
           <a class="btn ghost small" href="/api/labs/${labName}/handouts/export" download><${Icon} name="download" />handout ทั้งหมด</a>
           <button class="btn ghost small" onClick=${cloneLab}>สร้างซ้ำ</button>
+          ${isActive && lab.machines.length > 0 && (lab.machines.every(m => m.state === 'stopped')
+            ? html`<button class="btn ghost small" disabled=${busyJob}
+                onClick=${() => setPowerAsk({ scope: 'all', action: 'start' })}>เปิดทุกเครื่อง</button>`
+            : html`<button class="btn ghost small" disabled=${busyJob}
+                onClick=${() => setPowerAsk({ scope: 'all', action: 'stop' })}>ปิดทุกเครื่อง</button>`)}
           <button class="btn danger small" disabled=${busyJob}
             onClick=${() => { setConfirmText(''); setDestroyOpen(true); }}>Destroy…</button>
         </div>
@@ -1544,9 +1649,16 @@ function Dashboard({ labName }) {
         <div class="mac-grid">
           ${lab.machines.map(m => {
             const r = reach[m.user];
-            const pending = !m.public_ip || (m.is_windows && m.password === null);
-            const state = r && !r.reachable ? 'down' : pending ? 'pending' : '';
-            const statusText = r ? (r.reachable ? `พร้อมใช้ · ตอบใน ${r.ms} ms` : 'ติดต่อเครื่องไม่ได้')
+            const ec2 = m.state || 'running';
+            const moving = ['pending', 'stopping', 'shutting-down', 'rebooting'].includes(ec2);
+            const off = ec2 === 'stopped';
+            const pending = moving || (!off && (!m.public_ip || (m.is_windows && m.password === null)));
+            const state = off ? 'down' : r && !r.reachable ? 'down' : pending ? 'pending' : '';
+            const statusText = off ? 'ปิดเครื่องอยู่ — ไม่คิดค่า compute'
+              : ec2 === 'stopping' ? 'กำลังปิดเครื่อง…'
+              : ec2 === 'rebooting' ? 'กำลังรีสตาร์ท…'
+              : ec2 === 'pending' ? 'กำลังเปิดเครื่อง…'
+              : r ? (r.reachable ? `พร้อมใช้ · ตอบใน ${r.ms} ms` : 'ติดต่อเครื่องไม่ได้')
               : !m.public_ip ? 'ยังไม่มี IP' : pending ? 'กำลังบูต — รอรหัสผ่าน Windows' : 'พร้อมใช้';
             return html`
             <article class="badge ${osFamily(m.os, m.is_windows)} ${state}" key=${m.user}>
@@ -1559,22 +1671,43 @@ function Dashboard({ labName }) {
                 <div class="status-line">● ${statusText}</div>
               </div>
               <div class="fine">
-                <div><span class="k">IP</span><span class="v">${m.public_ip || '—'}</span>
+                <div><span class="k">IP</span><span class="v" title=${m.ip_changed ? 'IP เปลี่ยนหลังเปิดเครื่องใหม่ — กด Refresh เพื่ออัปเดต handout' : ''}>
+                  ${m.public_ip || (off ? 'ไม่มี (ปิดอยู่)' : '—')}${m.ip_changed ? html` <span style="color:var(--warn)">• ใหม่</span>` : ''}</span>
                   ${m.public_ip ? html`<button class="btn tiny" aria-label="คัดลอก IP ของ ${m.user}"
                     style=${copied[m.user] ? 'color:var(--good); border-color:var(--good)' : ''}
                     onClick=${() => copyIp(m)}>${copied[m.user] ? 'คัดลอกแล้ว' : 'คัดลอก'}</button>` : html`<span></span>`}</div>
                 <div><span class="k">Username</span><span class="v">${m.username}</span><span></span></div>
+                ${isActive && html`<div><span class="k">เครื่อง</span>
+                  <span class="btn-row" style="gap:6px">
+                    ${off
+                      ? html`<button class="btn tiny" disabled=${busyJob}
+                          onClick=${() => setPowerAsk({ scope: 'one', machine: m, action: 'start' })}>เปิดเครื่อง</button>`
+                      : html`<button class="btn tiny" disabled=${busyJob || moving}
+                          onClick=${() => setPowerAsk({ scope: 'one', machine: m, action: 'reboot' })}>รีสตาร์ท</button>
+                        <button class="btn tiny" disabled=${busyJob || moving}
+                          onClick=${() => setPowerAsk({ scope: 'one', machine: m, action: 'stop' })}>ปิดเครื่อง</button>`}
+                  </span><span></span></div>`}
+                <div><span class="k">ขนาด</span>
+                  <span class="v">${m.instance_type || '—'}${sizeInfo(m.instance_type)
+                    ? html` <span class="muted" style="font-family:var(--sans); font-size:12px">· ${sizeInfo(m.instance_type).ram} GB RAM</span>` : ''}</span>
+                  ${isActive ? html`<button class="btn tiny" disabled=${busyJob} aria-label="เปลี่ยนขนาดเครื่อง ${m.user}"
+                    onClick=${() => setSizing(m)}>เปลี่ยน</button>` : html`<span></span>`}</div>
                 <div><span class="k">Disk</span><span class="v">${m.disk_gb ? `${m.disk_gb} GB` : '—'}</span>
                   ${isActive ? html`<button class="btn tiny" disabled=${busyJob} aria-label="ขยาย disk ของ ${m.user}"
                     onClick=${() => setResizing(m)}>ขยาย</button>` : html`<span></span>`}</div>
                 <div><span class="k">Password</span>
                   ${!m.is_windows ? html`<span class="v sans">ใช้ key ใน handout</span><span></span>`
                   : m.password === null ? html`<span class="v sans">ยังไม่พร้อม (~5 นาทีหลังบูต)</span><span></span>`
-                  : revealed[m.user]
-                    ? html`<span class="v"><span class="pw-shown">${m.password}</span></span>
-                        <button class="btn tiny" onClick=${() => setRevealed({ ...revealed, [m.user]: false })}>ซ่อน</button>`
-                    : html`<span class="v masked">••••••••</span>
-                        <button class="btn tiny" onClick=${() => setRevealed({ ...revealed, [m.user]: true })}>แสดง</button>`}
+                  : html`${revealed[m.user]
+                      ? html`<span class="v"><span class="pw-shown">${m.password}</span></span>`
+                      : html`<span class="v masked">••••••••</span>`}
+                    <span class="btn-row" style="gap:6px; flex-wrap:nowrap">
+                      <button class="btn tiny" aria-label="คัดลอกรหัสผ่านของ ${m.user}"
+                        style=${copied[`pw:${m.user}`] ? 'color:var(--good); border-color:var(--good)' : ''}
+                        onClick=${() => copyText(`pw:${m.user}`, m.password)}>${copied[`pw:${m.user}`] ? 'คัดลอกแล้ว' : 'คัดลอก'}</button>
+                      <button class="btn tiny" onClick=${() => setRevealed({ ...revealed, [m.user]: !revealed[m.user] })}>
+                        ${revealed[m.user] ? 'ซ่อน' : 'แสดง'}</button>
+                    </span>`}
                 </div>
               </div>
               <div class="foot">
@@ -1599,6 +1732,16 @@ function Dashboard({ labName }) {
       ${isActive && lab.machines.length > 0 && html`
         <div style="margin-top:28px"><${GuideCard} labName=${labName} disabled=${busyJob} onDone=${load} /></div>`}
 
+      ${powerAsk && html`<${ConfirmModal}
+        title=${{ reboot: 'รีสตาร์ท', stop: 'ปิดเครื่อง', start: 'เปิดเครื่อง' }[powerAsk.action]
+          + (powerAsk.scope === 'all' ? 'ทุกเครื่อง?' : ` ${powerAsk.machine.user}?`)}
+        confirmLabel=${{ reboot: 'รีสตาร์ท', stop: 'ปิดเครื่อง', start: 'เปิดเครื่อง' }[powerAsk.action]}
+        onConfirm=${() => doPower(powerAsk)} onClose=${() => setPowerAsk(null)}>
+        ${powerAsk.action === 'reboot' ? 'ผู้ใช้ที่ต่ออยู่จะหลุด ~1-3 นาที — ข้อมูลในเครื่องไม่หาย'
+          : powerAsk.action === 'stop' ? 'ข้อมูลในเครื่องไม่หาย ไม่คิดค่า compute ระหว่างปิด (ยังคิดค่า disk) · เปิดใหม่แล้ว IP จะเปลี่ยน — ต้องกด Refresh เพื่อสร้าง handout ใหม่'
+          : 'ใช้เวลาบูต ~1-5 นาที · IP จะเปลี่ยน — กด Refresh หลังเปิดเพื่ออัปเดต handout'}
+      </${ConfirmModal}>`}
+      ${sizing && html`<${SizeModal} labName=${labName} machine=${sizing} onClose=${() => setSizing(null)} />`}
       ${resizing && html`<${DiskModal} labName=${labName} machine=${resizing}
         onClose=${() => setResizing(null)} />`}
       ${removing && html`<${RemoveUserModal} labName=${labName} machine=${removing}

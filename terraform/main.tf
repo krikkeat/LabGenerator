@@ -251,7 +251,8 @@ resource "aws_instance" "lab" {
 
   ami = (local.user_os_name[each.key] != "" ? local.os_ami[local.user_os_name[each.key]]
   : local.use_custom ? var.custom_ami : local.os_ami[var.os])
-  instance_type          = var.instance_type
+  # ขนาดรายเครื่อง — terraform เปลี่ยนให้แบบ stop → modify → start (เครื่องเดิม ข้อมูลไม่หาย)
+  instance_type          = lookup(var.user_instance_type, each.key, var.instance_type)
   subnet_id              = aws_subnet.public.id
   vpc_security_group_ids = [aws_security_group.lab.id]
   key_name               = aws_key_pair.user[each.key].key_name

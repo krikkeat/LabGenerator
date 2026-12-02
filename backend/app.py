@@ -739,6 +739,7 @@ def api_lab_detail(lab_name: str):
                 })
             if not info["os"]:
                 info["os"] = next(iter(lab_info.values()))["os"]
+            _attach_live_state(info["machines"], cfg or {})
     return info
 
 
@@ -927,7 +928,7 @@ def api_extend(lab_name: str, body: ExtendBody):
 
 
 class PowerBody(BaseModel):
-    action: str          # stop | start
+    action: str          # stop | start | reboot
 
 
 @app.post("/api/labs/{lab_name}/power")
@@ -937,8 +938,8 @@ def api_power(lab_name: str, body: PowerBody):
     ไม่ลบอะไร: EBS ยังอยู่ ข้อมูลในเครื่องยังอยู่ · public IP จะเปลี่ยนหลัง start
     จึงต้องสร้าง handout ใหม่ตามด้วย
     """
-    if body.action not in ("stop", "start"):
-        raise HTTPException(400, "action ต้องเป็น stop หรือ start")
+    if body.action not in ("stop", "start", "reboot"):
+        raise HTTPException(400, "action ต้องเป็น stop, start หรือ reboot")
     row = db.get_lab(lab_name)
     if row and row["status"] not in ("active",):
         raise HTTPException(409, f"lab '{lab_name}' สถานะ {row['status']}")
@@ -965,6 +966,34 @@ def api_power(lab_name: str, body: PowerBody):
     if body.action == "start":
         # IP ใหม่หลังเปิดเครื่อง — handout เดิมจะพาผู้เรียนไปผิดที่
         res["note"] = "IP จะเปลี่ยนหลังเครื่องบูตเสร็จ — กด Refresh เพื่อสร้าง handout ใหม่"
+    return res
+
+
+@app.post("/api/labs/{lab_name}/users/{user}/power")
+def api_power_user(lab_name: str, user: str, body: PowerBody):
+    """restart / shutdown / เปิด เครื่องเดียว — สั่ง EC2 ตรง ไม่ผ่าน terraform (ไม่แตะ state)"""
+    if body.action not in ("stop", "start", "reboot"):
+        raise HTTPException(400, "action ต้องเป็น stop, start หรือ reboot")
+    row = db.get_lab(lab_name)
+    if row and row["status"] != "active":
+        raise HTTPException(409, f"lab '{lab_name}' สถานะ {row['status']}")
+    try:
+        outputs = jobs.tf_outputs_for(lab_name) or {}
+    except (jobs.JobFailure, ValueError, OSError) as e:
+        raise HTTPException(400, f"อ่านข้อมูลเครื่องไม่ได้: {e}")
+    vm = (outputs.get("lab_info") or {}).get(user)
+    if not vm:
+        raise HTTPException(404, f"ไม่มีเครื่องของ '{user}' ใน lab นี้")
+    cfg = _find_config_for(lab_name) or {}
+    try:
+        with aws.using_profile(cfg.get("aws_profile")):
+            res = aws.power_instances([vm["instance_id"]], body.action, region=cfg.get("region"))
+    except aws.AwsError as e:
+        if e.code == "UnsupportedOperation" and cfg.get("use_spot"):
+            raise HTTPException(400, "เครื่อง spot หยุดชั่วคราวไม่ได้ (ข้อกำหนดของ AWS) — restart ได้ หรือ destroy ทิ้ง")
+        raise HTTPException(400, str(e))
+    if body.action == "start":
+        res["note"] = "IP จะเปลี่ยนหลังเครื่องบูต — กด Refresh เพื่อสร้าง handout ใหม่ด้วย IP ใหม่"
     return res
 
 
@@ -1041,9 +1070,63 @@ def api_add_users(lab_name: str, body: AddUsersBody):
     return {"job_id": job_id, "lab_name": lab_name, "users": new}
 
 
+def _attach_live_state(machines, cfg):
+    """เติมสถานะสด (running/stopped/...) และ IP ปัจจุบันจาก EC2 — อ่านไม่ได้ก็ปล่อยไว้ตาม state"""
+    try:
+        with aws.using_profile(cfg.get("aws_profile")):
+            live = aws.instance_states([m["instance_id"] for m in machines], region=cfg.get("region"))
+    except aws.AwsError:
+        return
+    for m in machines:
+        cur = live.get(m["instance_id"])
+        if not cur:
+            continue
+        m["state"] = cur["state"]
+        m["instance_type"] = cur.get("type")
+        # IP ใน handout มาจาก terraform state — เปลี่ยนหลัง stop/start ต้อง Refresh
+        m["ip_changed"] = bool(cur["public_ip"]) and cur["public_ip"] != m["public_ip"]
+        m["public_ip"] = cur["public_ip"] or (None if cur["state"] == "stopped" else m["public_ip"])
+
+
 def _disk_gb(cfg, user):
     return ((cfg.get("user_disk_gb") or {}).get(user)
             or cfg.get("root_volume_gb") or labctl.DEFAULT_DISK_GB)
+
+
+class SizeBody(BaseModel):
+    instance_type: str
+
+
+@app.post("/api/labs/{lab_name}/users/{user}/size", status_code=202)
+def api_resize_vm(lab_name: str, user: str, body: SizeBody):
+    """เปลี่ยนขนาดเครื่องเดียว — AWS ต้อง stop → เปลี่ยน type → start (ข้อมูลไม่หาย, IP เปลี่ยน)"""
+    row = db.get_lab(lab_name)
+    if not row or not row.get("config_json"):
+        raise HTTPException(404, f"ไม่พบ lab '{lab_name}' ที่สร้างจากหน้าเว็บ")
+    if row["status"] != "active":
+        raise HTTPException(409, f"lab '{lab_name}' สถานะ {row['status']} — เปลี่ยนขนาดได้เฉพาะ lab ที่ active")
+    stored = json.loads(row["config_json"])
+    if user not in stored.get("users", []):
+        raise HTTPException(404, f"ไม่มีผู้เรียนชื่อ '{user}' ใน lab นี้")
+    new_type = body.instance_type.strip()
+    if stored.get("use_spot"):
+        raise HTTPException(400, "เครื่อง spot หยุดเพื่อเปลี่ยนขนาดไม่ได้ (ข้อกำหนดของ AWS)")
+    current = (stored.get("user_instance_type") or {}).get(user) or stored.get("instance_type")
+    if new_type == current:
+        raise HTTPException(400, f"เครื่องนี้เป็น {new_type} อยู่แล้ว")
+    updated = {**stored, "user_instance_type": {**(stored.get("user_instance_type") or {}), user: new_type}}
+    try:
+        cfg = labctl.apply_product(labctl.validate_config(dict(updated)))
+        with aws.using_profile(stored.get("aws_profile")):
+            aws.resolve_verified()
+    except labctl.ConfigError as e:
+        raise HTTPException(400, str(e))
+    except aws.AwsError as e:
+        raise HTTPException(400, str(e))
+    db.update_lab_config(lab_name, updated)
+    job_id = jobs.enqueue("resize_vm", {**cfg, "_resize_user": user,
+                                        "_resize_from": current, "_resize_to": new_type})
+    return {"job_id": job_id, "lab_name": lab_name, "user": user, "instance_type": new_type}
 
 
 class DiskBody(BaseModel):
@@ -1107,6 +1190,11 @@ def api_remove_user(lab_name: str, user: str):
         raise HTTPException(400, "เป็นเครื่องสุดท้ายของ lab — ถ้าจะลบให้ใช้ Destroy ทั้ง lab")
     user_os = {u: o for u, o in (stored.get("user_os") or {}).items() if u != user}
     updated = {**stored, "users": [u for u in users if u != user]}
+    sizes = {u: t for u, t in (stored.get("user_instance_type") or {}).items() if u != user}
+    if sizes:
+        updated["user_instance_type"] = sizes
+    else:
+        updated.pop("user_instance_type", None)
     disks = {u: g for u, g in (stored.get("user_disk_gb") or {}).items() if u != user}
     if disks:
         updated["user_disk_gb"] = disks

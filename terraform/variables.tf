@@ -115,3 +115,14 @@ variable "user_disk_gb" {
     error_message = "user_disk_gb ต้องอยู่ระหว่าง 8-2048 GB"
   }
 }
+
+variable "user_instance_type" {
+  description = "ขนาดเครื่องรายคน (user => instance type) — คนที่ไม่อยู่ใน map ใช้ instance_type ของ lab"
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for t in values(var.user_instance_type) : can(regex("^[a-z0-9-]+\\.[a-z0-9]+$", t))])
+    error_message = "user_instance_type ต้องเป็นชื่อ instance type เช่น t3.xlarge"
+  }
+}

@@ -119,6 +119,12 @@ def validate_config(cfg):
             raise ConfigError(f"user_os อ้างถึง '{u}' ที่ไม่อยู่ใน users")
         if osname not in SUPPORTED_OS:
             raise ConfigError(f"os '{osname}' ของ {u} ไม่รองรับ — เลือกจาก: {', '.join(SUPPORTED_OS)}")
+    # ขนาดเครื่องรายเครื่อง (เปลี่ยนทีหลังจากหน้า lab)
+    for u, t in (cfg.get("user_instance_type") or {}).items():
+        if u not in cfg["users"]:
+            raise ConfigError(f"user_instance_type อ้างถึง '{u}' ที่ไม่อยู่ใน users")
+        if not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9]+", t or ""):
+            raise ConfigError(f"instance type ของ {u} ไม่ถูกต้อง: '{t}'")
     # ขนาด disk รายเครื่อง (เพิ่มทีหลังจากหน้า lab)
     for u, gb in (cfg.get("user_disk_gb") or {}).items():
         if u not in cfg["users"]:
@@ -301,6 +307,7 @@ def build_tfvars(cfg):
         "use_spot": bool(cfg.get("use_spot", False)),
         "user_os": cfg.get("user_os") or {},
         "user_disk_gb": cfg.get("user_disk_gb") or {},
+        "user_instance_type": cfg.get("user_instance_type") or {},
     }
     bootstrap = cfg.get("bootstrap_script", "")
     if bootstrap:

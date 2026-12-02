@@ -607,14 +607,14 @@ def power_instances(instance_ids, action, region=None, timeout=30):
     ทำไมไม่ใช้ terraform: การ stop ไม่ได้เปลี่ยนรูปทรงของ infrastructure จึงไม่ควร
     ไปแตะ state · แถม terraform ไม่มี resource สำหรับ "หยุดเครื่องชั่วคราว" อยู่แล้ว
     """
-    if action not in ("stop", "start"):
+    actions = {"stop": "StopInstances", "start": "StartInstances", "reboot": "RebootInstances"}
+    if action not in actions:
         raise AwsError(f"ไม่รู้จักคำสั่ง '{action}'")
     if not instance_ids:
         return {"action": action, "instances": []}
     creds = resolve_verified(timeout=timeout)
     region = region or creds["region"]
-    params = {"Action": "StopInstances" if action == "stop" else "StartInstances",
-              "Version": EC2_API_VERSION}
+    params = {"Action": actions[action], "Version": EC2_API_VERSION}
     for i, iid in enumerate(instance_ids, 1):
         params[f"InstanceId.{i}"] = iid
     root = _signed_post("ec2", region, f"ec2.{region}.amazonaws.com", params,
@@ -625,7 +625,29 @@ def power_instances(instance_ids, action, region=None, timeout=30):
         out.append({"instance_id": item.findtext("{*}instanceId"),
                     "previous": item.findtext("{*}previousState/{*}name"),
                     "current": item.findtext("{*}currentState/{*}name")})
+    if action == "reboot":          # RebootInstances ตอบแค่ true — ไม่มีสถานะรายเครื่อง
+        out = [{"instance_id": i, "previous": "running", "current": "rebooting"} for i in instance_ids]
     return {"action": action, "region": region, "instances": out}
+
+
+def instance_states(instance_ids, region=None, timeout=8):
+    """สถานะสดจาก EC2: {instance_id: {"state", "public_ip"}} — IP เปลี่ยนทุกครั้งที่ stop/start
+    จึงต้องอ่านจาก AWS ไม่ใช่จาก terraform state"""
+    if not instance_ids:
+        return {}
+    creds = resolve_verified(timeout=timeout)
+    region = region or creds["region"]
+    params = {"Action": "DescribeInstances", "Version": EC2_API_VERSION}
+    for i, iid in enumerate(instance_ids, 1):
+        params[f"InstanceId.{i}"] = iid
+    root = _signed_post("ec2", region, f"ec2.{region}.amazonaws.com", params,
+                        creds["access_key"], creds["secret_key"], creds["session_token"], timeout)
+    out = {}
+    for item in root.findall(".//{*}reservationSet/{*}item/{*}instancesSet/{*}item"):
+        out[item.findtext("{*}instanceId")] = {"state": item.findtext("{*}instanceState/{*}name"),
+                                               "public_ip": item.findtext("{*}ipAddress"),
+                                               "type": item.findtext("{*}instanceType")}
+    return out
 
 
 _regions_cache = {"t": 0.0, "list": None}

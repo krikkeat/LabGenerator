@@ -348,6 +348,20 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
                         f"-var-file={varfile.name}"], lab=lab, log=log)
                 _set_phase(job_id, "extend")
                 _extend_filesystem(lab, target, log)
+            elif kind == "resize_vm":
+                target = cfg["_resize_user"]
+                _set_phase(job_id, "apply")
+                log.write(f"เปลี่ยนขนาดเครื่อง {target}: {cfg['_resize_from']} → {cfg['_resize_to']} "
+                          "(AWS จะ stop → เปลี่ยน type → start · ข้อมูลไม่หาย · IP เปลี่ยน)\n")
+                _tfrun(["apply", "-auto-approve", "-input=false",
+                        f"-var-file={varfile.name}"], lab=lab, log=log)
+                # IP ใหม่หลัง start — ดึงจาก AWS ให้ state ตรงก่อนสร้าง handout
+                _set_phase(job_id, "export")
+                _tfrun(["apply", "-refresh-only", "-auto-approve", "-input=false",
+                        f"-var-file={varfile.name}"], lab=lab, log=log)
+                pending = _export_lab(cfg, lab, log)
+                if pending:
+                    start_password_watcher(cfg, pending)
             elif kind == "extend_fs":
                 target = cfg["_resize_user"]
                 _set_phase(job_id, "apply")
@@ -411,6 +425,8 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
         msg = str(e) or e.__class__.__name__
         if kind == "add_users":
             msg += _rollback_new_users(lab, cfg.get("_new_users", []))
+        elif kind == "resize_vm":
+            msg += _rollback_size(lab, cfg["_resize_user"], cfg["_resize_from"])
         elif kind == "resize_disk":
             msg += _rollback_disk(lab, cfg["_resize_user"], cfg["_resize_from"],
                                   Path(log_path).read_text(encoding="utf-8", errors="ignore"))
@@ -418,7 +434,7 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
         # refresh/export ไม่ได้แก้อะไรบน AWS — ล้มแล้ว lab ยังใช้งานได้ตามเดิม
         # อย่าไปปั๊ม error ทับสถานะที่ยังดีอยู่
         # add_users ล้มก็ไม่กระทบเครื่องเดิม — lab ยังใช้ต่อได้
-        if kind not in ("refresh", "export", "add_users", "remove_user", "resize_disk", "extend_fs"):
+        if kind not in ("refresh", "export", "add_users", "remove_user", "resize_disk", "extend_fs", "resize_vm"):
             db.set_lab_status(lab, "error")
         with open(log_path, "a", encoding="utf-8") as log:
             log.write(f"\n[job] ล้มเหลว: {msg}\n")
@@ -542,6 +558,24 @@ def _extend_filesystem(lab, user, log):
     err = (res.stderr or res.stdout).strip()[-300:] if res is not None else err
     log.write("ขยาย filesystem อัตโนมัติไม่สำเร็จ (เช่น allowed_cidr ไม่รวม IP เครื่องนี้) — "
               f"SSH เข้าเครื่องแล้วรันเอง:\n{GROW_LINUX_FS}\n(รายละเอียด: {err})\n")
+
+
+def _rollback_size(lab, user, previous):
+    """เปลี่ยนขนาดไม่สำเร็จ (เช่น type นี้ไม่มีใน AZ): คืนค่าเดิมใน config"""
+    import json as _json
+    row = db.get_lab(lab)
+    if not row or not row.get("config_json"):
+        return ""
+    stored = _json.loads(row["config_json"])
+    sizes = dict(stored.get("user_instance_type") or {})
+    if previous and previous != stored.get("instance_type"):
+        sizes[user] = previous
+    else:
+        sizes.pop(user, None)
+    stored["user_instance_type"] = sizes
+    db.update_lab_config(lab, stored)
+    return (f"\n\nคืนขนาดของ {user} เป็น {previous} ใน config แล้ว — ถ้าเครื่องค้างที่สถานะ stopped "
+            "กด 'เปิดเครื่อง' บนบัตรได้เลย")
 
 
 def _rollback_disk(lab, user, previous, msg):
