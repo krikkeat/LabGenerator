@@ -338,6 +338,15 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
                 pending = _export_lab(cfg, lab, log)
                 if pending:
                     start_password_watcher(cfg, pending)
+            elif kind == "resize_disk":
+                target = cfg["_resize_user"]
+                _set_phase(job_id, "apply")
+                log.write(f"ขยาย disk ของ {target}: {cfg['_resize_from']} → {cfg['_resize_to']} GB "
+                          "(in-place — เครื่องไม่ reboot ข้อมูลไม่หาย)\n")
+                _tfrun(["apply", "-auto-approve", "-input=false",
+                        f"-var-file={varfile.name}"], lab=lab, log=log)
+                _set_phase(job_id, "extend")
+                _extend_filesystem(lab, target, log)
             elif kind == "remove_user":
                 target = cfg["_remove_user"]
                 _set_phase(job_id, "destroy")
@@ -393,11 +402,14 @@ def _run_job_body(job_id, kind, cfg, lab, log_path):
         msg = str(e) or e.__class__.__name__
         if kind == "add_users":
             msg += _rollback_new_users(lab, cfg.get("_new_users", []))
+        elif kind == "resize_disk":
+            msg += _rollback_disk(lab, cfg["_resize_user"], cfg["_resize_from"],
+                                  Path(log_path).read_text(encoding="utf-8", errors="ignore"))
         db.update_job(job_id, state="error", error=msg, finished_at=time.time())
         # refresh/export ไม่ได้แก้อะไรบน AWS — ล้มแล้ว lab ยังใช้งานได้ตามเดิม
         # อย่าไปปั๊ม error ทับสถานะที่ยังดีอยู่
         # add_users ล้มก็ไม่กระทบเครื่องเดิม — lab ยังใช้ต่อได้
-        if kind not in ("refresh", "export", "add_users", "remove_user"):
+        if kind not in ("refresh", "export", "add_users", "remove_user", "resize_disk"):
             db.set_lab_status(lab, "error")
         with open(log_path, "a", encoding="utf-8") as log:
             log.write(f"\n[job] ล้มเหลว: {msg}\n")
@@ -418,6 +430,62 @@ def _remove_user_files(lab, user, log):
             continue
         log.write(f"ลบ {t.relative_to(labctl.BASE_DIR) if t.is_relative_to(labctl.BASE_DIR) else t}\n")
     (labctl.HANDOUTS_DIR / f"{lab}-all.zip").unlink(missing_ok=True)
+
+
+GROW_LINUX_FS = r"""set -e
+SRC=$(findmnt -no SOURCE /); PART=$(basename "$SRC")
+DISK=$(lsblk -no pkname "$SRC"); NUM=$(cat /sys/class/block/$PART/partition)
+sudo growpart "/dev/$DISK" "$NUM" || true          # NOCHANGE = ขยายไปแล้ว ไม่ใช่ error
+if [ "$(findmnt -no FSTYPE /)" = xfs ]; then sudo xfs_growfs /; else sudo resize2fs "$SRC"; fi
+df -h / | tail -1"""
+GROW_WINDOWS_PS = ("Resize-Partition -DriveLetter C -Size "
+                   "(Get-PartitionSupportedSize -DriveLetter C).SizeMax")
+SSH_TIMEOUT = 60
+
+
+def _extend_filesystem(lab, user, log):
+    """EBS ใหญ่ขึ้นแล้ว แต่ partition/filesystem ในเครื่องยังขนาดเดิม — ขยายให้ (Linux ผ่าน SSH)
+
+    ไม่ทำให้ job ล้มถ้าขยายไม่ได้: disk บน AWS ขยายสำเร็จแล้ว ที่เหลือทำเองในเครื่องได้"""
+    vm = ((tf_outputs_for(lab) or {}).get("lab_info") or {}).get(user)
+    if not vm:
+        log.write("อ่านข้อมูลเครื่องไม่ได้ — ข้ามการขยาย filesystem\n")
+        return
+    if vm["is_windows"]:
+        log.write("Windows: ขยาย drive C: เองในเครื่อง — เปิด PowerShell (Run as Administrator) แล้วรัน\n"
+                  f"  {GROW_WINDOWS_PS}\n(หรือ Disk Management → คลิกขวา C: → Extend Volume)\n")
+        return
+    key = labctl.KEYS_DIR / lab / f"{user}.pem"
+    cmd = ["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+           "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+           f"{vm['username']}@{vm['public_ip']}", GROW_LINUX_FS]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=SSH_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        res = None
+        err = str(e)
+    if res is not None and res.returncode == 0:
+        log.write(f"ขยาย filesystem แล้ว: {res.stdout.strip().splitlines()[-1]}\n")
+        return
+    err = (res.stderr or res.stdout).strip()[-300:] if res is not None else err
+    log.write("ขยาย filesystem อัตโนมัติไม่สำเร็จ (เช่น allowed_cidr ไม่รวม IP เครื่องนี้) — "
+              f"SSH เข้าเครื่องแล้วรันเอง:\n{GROW_LINUX_FS}\n(รายละเอียด: {err})\n")
+
+
+def _rollback_disk(lab, user, previous, msg):
+    """ขยายไม่สำเร็จ: คืนขนาดเดิมใน config — ไม่งั้น apply ครั้งหน้าจะพยายามขยายซ้ำเอง"""
+    import json as _json
+    row = db.get_lab(lab)
+    if not row or not row.get("config_json"):
+        return ""
+    stored = _json.loads(row["config_json"])
+    disks = dict(stored.get("user_disk_gb") or {})
+    disks[user] = previous
+    stored["user_disk_gb"] = disks
+    db.update_lab_config(lab, stored)
+    hint = ("\n\nAWS ให้แก้ขนาด EBS ได้ครั้งเดียวต่อ 6 ชั่วโมงต่อ volume — รอแล้วลองใหม่"
+            if "IncorrectModificationState" in msg or "6 hours" in msg else "")
+    return f"{hint}\n\nคืนขนาด disk ของ {user} เป็น {previous} GB ใน config แล้ว"
 
 
 def _rollback_new_users(lab, new_users):

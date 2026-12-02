@@ -911,6 +911,7 @@ const PHASES = {
   reset: [['reset', 'สร้างเครื่องของผู้เรียนใหม่'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
   export: [['export', 'สร้าง handout + zip ใหม่'], ['done', 'เสร็จสิ้น']],
   retire_account: [['done', 'destroy lab ครบ → sign out SSO → ลบโปรไฟล์']],
+  resize_disk: [['apply', 'ขยาย disk บน AWS'], ['extend', 'ขยาย filesystem ในเครื่อง'], ['done', 'เสร็จสิ้น']],
   remove_user: [['destroy', 'ลบเครื่องบน AWS'], ['cleanup', 'ลบ key/handout ของเครื่องนี้'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
   add_users: [['apply', 'สร้างเครื่องที่เพิ่มบน AWS'], ['export', 'สร้าง handout ใหม่'], ['done', 'เสร็จสิ้น']],
   destroy: [['destroy', 'ลบ resource ทั้งหมดบน AWS'], ['cleanup', 'ลบ key/handout ในเครื่อง'], ['done', 'เสร็จสิ้น']],
@@ -964,9 +965,9 @@ function JobView({ jobId, labName }) {
     <div class="screen" style="max-width:920px">
       <h1 class="page-title" style="margin-bottom:16px">
         ${done ? (failed ? 'งานล้มเหลว' : kind === 'destroy' ? 'ลบเสร็จแล้ว'
-            : kind === 'retire_account' ? 'ลบ account เสร็จแล้ว' : kind === 'remove_user' ? 'ลบเครื่องเสร็จแล้ว' : kind === 'add_users' ? 'เพิ่มเครื่องเสร็จแล้ว'
+            : kind === 'resize_disk' ? 'ขยาย disk เสร็จแล้ว' : kind === 'retire_account' ? 'ลบ account เสร็จแล้ว' : kind === 'remove_user' ? 'ลบเครื่องเสร็จแล้ว' : kind === 'add_users' ? 'เพิ่มเครื่องเสร็จแล้ว'
             : kind === 'export' ? 'สร้าง handout ใหม่เสร็จแล้ว' : 'สร้างเสร็จแล้ว')
-          : kind === 'destroy' ? 'กำลังลบ' : kind === 'retire_account' ? 'กำลังลบ account' : kind === 'remove_user' ? 'กำลังลบเครื่อง'
+          : kind === 'destroy' ? 'กำลังลบ' : kind === 'resize_disk' ? 'กำลังขยาย disk' : kind === 'retire_account' ? 'กำลังลบ account' : kind === 'remove_user' ? 'กำลังลบเครื่อง'
           : kind === 'add_users' ? 'กำลังเพิ่มเครื่อง' : kind === 'refresh' ? 'กำลัง refresh'
           : kind === 'export' ? 'กำลังสร้าง handout ใหม่' : 'กำลังสร้าง'}
         ${' '}<span class="mono muted" style="font:500 14px var(--mono)">${labName}</span></h1>
@@ -1260,6 +1261,67 @@ function AddUsersModal({ labName, existing, labOs, onClose }) {
     </div>`;
 }
 
+const MAX_DISK_GB = 2048;
+
+function DiskModal({ labName, machine, onClose }) {
+  const current = machine.disk_gb || 30;
+  const presets = [50, 100, 200, 500].filter(g => g > current);
+  const [size, setSize] = useState(presets[0] || current + 10);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape' && !busy) onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
+
+  const valid = Number.isInteger(size) && size > current && size <= MAX_DISK_GB;
+  const extra = valid ? size - current : 0;
+
+  async function submit() {
+    if (!valid) return;
+    setBusy(true); setErr(null);
+    try {
+      const r = await api(`/labs/${labName}/users/${machine.user}/disk`, {
+        method: 'POST', body: JSON.stringify({ size_gb: size }) });
+      nav(`/job/${r.job_id}?lab=${labName}`);
+    } catch (e) { setErr(e.message); setBusy(false); }
+  }
+
+  return html`
+    <div class="modal-overlay" onClick=${(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dk-title">
+        <div id="dk-title" class="modal-title">ขยาย disk ของ <span class="mono">${machine.user}</span></div>
+        <div class="modal-sub">ตอนนี้ ${current} GB · ขยายได้ทันทีโดยไม่ reboot ข้อมูลไม่หาย</div>
+
+        <div class="flabel">ขนาดใหม่ (GB)</div>
+        <div class="btn-row" style="margin-bottom:10px">
+          ${presets.map(g => html`<button key=${g} class="btn ${size === g ? 'primary' : 'ghost'} small"
+            onClick=${() => setSize(g)}>${g} GB</button>`)}
+        </div>
+        <input type="number" min=${current + 1} max=${MAX_DISK_GB} value=${size} autofocus
+          onInput=${(e) => setSize(parseInt(e.target.value, 10))}
+          onKeyDown=${(e) => { if (e.key === 'Enter') submit(); }} />
+        ${!valid && html`<div class="field-err">ต้องมากกว่า ${current} GB และไม่เกิน ${MAX_DISK_GB} GB</div>`}
+
+        <div class="modal-note">
+          ${valid && html`+${extra} GB ≈ $${(extra * 0.0968).toFixed(2)}/เดือน (gp3 ap-southeast-1) · `}
+          ลดขนาดกลับไม่ได้ และ AWS ให้แก้ได้ครั้งเดียวทุก 6 ชั่วโมง
+          ${machine.is_windows
+            ? html`<br />Windows: เสร็จแล้วต้องขยาย drive C: ในเครื่องเอง — ดูคำสั่งในหน้า job`
+            : html`<br />Linux: labctl จะ SSH เข้าไปขยาย filesystem ให้เอง`}
+        </div>
+        <${ErrBox} err=${err} />
+        <div class="modal-actions">
+          <button class="btn ghost" disabled=${busy} onClick=${onClose}>ยกเลิก</button>
+          <button class="btn primary" disabled=${busy || !valid} onClick=${submit}>
+            ${busy ? 'กำลังเริ่ม…' : `ขยายเป็น ${valid ? size : '—'} GB`}</button>
+        </div>
+      </div>
+    </div>`;
+}
+
 function RemoveUserModal({ labName, machine, onClose }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -1308,6 +1370,7 @@ function Dashboard({ labName }) {
   const [reach, setReach] = useState({});
   const [reachBusy, setReachBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [resizing, setResizing] = useState(null);
   const [removing, setRemoving] = useState(null);
 
   const load = useCallback(() => {
@@ -1469,6 +1532,9 @@ function Dashboard({ labName }) {
                     style=${copied[m.user] ? 'color:var(--good); border-color:var(--good)' : ''}
                     onClick=${() => copyIp(m)}>${copied[m.user] ? 'คัดลอกแล้ว' : 'คัดลอก'}</button>` : html`<span></span>`}</div>
                 <div><span class="k">Username</span><span class="v">${m.username}</span><span></span></div>
+                <div><span class="k">Disk</span><span class="v">${m.disk_gb ? `${m.disk_gb} GB` : '—'}</span>
+                  ${isActive ? html`<button class="btn tiny" disabled=${busyJob} aria-label="ขยาย disk ของ ${m.user}"
+                    onClick=${() => setResizing(m)}>ขยาย</button>` : html`<span></span>`}</div>
                 <div><span class="k">Password</span>
                   ${!m.is_windows ? html`<span class="v sans">ใช้ key ใน handout</span><span></span>`
                   : m.password === null ? html`<span class="v sans">ยังไม่พร้อม (~5 นาทีหลังบูต)</span><span></span>`
@@ -1501,6 +1567,8 @@ function Dashboard({ labName }) {
       ${isActive && lab.machines.length > 0 && html`
         <div style="margin-top:28px"><${GuideCard} labName=${labName} disabled=${busyJob} onDone=${load} /></div>`}
 
+      ${resizing && html`<${DiskModal} labName=${labName} machine=${resizing}
+        onClose=${() => setResizing(null)} />`}
       ${removing && html`<${RemoveUserModal} labName=${labName} machine=${removing}
         onClose=${() => setRemoving(null)} />`}
 

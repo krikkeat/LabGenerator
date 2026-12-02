@@ -246,8 +246,9 @@ resource "aws_instance" "lab" {
     }
   }
 
+  # ขนาด disk รายเครื่อง — เพิ่มทีหลังได้แบบ in-place (EBS ModifyVolume) ไม่ต้องสร้างเครื่องใหม่
   root_block_device {
-    volume_size = var.root_volume_gb
+    volume_size = lookup(var.user_disk_gb, each.key, var.root_volume_gb)
     volume_type = "gp3"
   }
 

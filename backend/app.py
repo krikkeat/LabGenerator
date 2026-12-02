@@ -734,6 +734,7 @@ def api_lab_detail(lab_name: str):
                     "is_windows": vm["is_windows"],
                     "instance_id": vm["instance_id"],
                     "password": passwords.get(user),
+                    "disk_gb": _disk_gb(cfg or {}, user),
                     "handout_ready": zip_path.exists(),
                 })
             if not info["os"]:
@@ -1040,6 +1041,46 @@ def api_add_users(lab_name: str, body: AddUsersBody):
     return {"job_id": job_id, "lab_name": lab_name, "users": new}
 
 
+def _disk_gb(cfg, user):
+    return ((cfg.get("user_disk_gb") or {}).get(user)
+            or cfg.get("root_volume_gb") or labctl.DEFAULT_DISK_GB)
+
+
+class DiskBody(BaseModel):
+    size_gb: int
+
+
+@app.post("/api/labs/{lab_name}/users/{user}/disk", status_code=202)
+def api_resize_disk(lab_name: str, user: str, body: DiskBody):
+    """ขยาย disk ของเครื่องเดียว — EBS ขยายแบบ in-place แล้วขยาย filesystem ต่อในเครื่อง"""
+    row = db.get_lab(lab_name)
+    if not row or not row.get("config_json"):
+        raise HTTPException(404, f"ไม่พบ lab '{lab_name}' ที่สร้างจากหน้าเว็บ")
+    if row["status"] != "active":
+        raise HTTPException(409, f"lab '{lab_name}' สถานะ {row['status']} — ขยาย disk ได้เฉพาะ lab ที่ active")
+    stored = json.loads(row["config_json"])
+    if user not in stored.get("users", []):
+        raise HTTPException(404, f"ไม่มีผู้เรียนชื่อ '{user}' ใน lab นี้")
+    current = _disk_gb(stored, user)
+    if body.size_gb <= current:
+        raise HTTPException(400, f"ขนาดใหม่ต้องมากกว่าเดิม ({current} GB) — EBS ลดขนาดไม่ได้")
+    if body.size_gb > labctl.MAX_DISK_GB:
+        raise HTTPException(400, f"ขยายได้ไม่เกิน {labctl.MAX_DISK_GB} GB")
+    updated = {**stored, "user_disk_gb": {**(stored.get("user_disk_gb") or {}), user: body.size_gb}}
+    try:
+        cfg = labctl.apply_product(labctl.validate_config(dict(updated)))
+        with aws.using_profile(stored.get("aws_profile")):
+            aws.resolve_verified()
+    except labctl.ConfigError as e:
+        raise HTTPException(400, str(e))
+    except aws.AwsError as e:
+        raise HTTPException(400, str(e))
+    db.update_lab_config(lab_name, updated)
+    job_id = jobs.enqueue("resize_disk", {**cfg, "_resize_user": user,
+                                          "_resize_from": current, "_resize_to": body.size_gb})
+    return {"job_id": job_id, "lab_name": lab_name, "user": user, "size_gb": body.size_gb}
+
+
 @app.delete("/api/labs/{lab_name}/users/{user}", status_code=202)
 def api_remove_user(lab_name: str, user: str):
     """ลบเครื่องของผู้เรียนคนเดียว — terraform for_each ลบเฉพาะ resource ของคนนั้น"""
@@ -1056,6 +1097,11 @@ def api_remove_user(lab_name: str, user: str):
         raise HTTPException(400, "เป็นเครื่องสุดท้ายของ lab — ถ้าจะลบให้ใช้ Destroy ทั้ง lab")
     user_os = {u: o for u, o in (stored.get("user_os") or {}).items() if u != user}
     updated = {**stored, "users": [u for u in users if u != user]}
+    disks = {u: g for u, g in (stored.get("user_disk_gb") or {}).items() if u != user}
+    if disks:
+        updated["user_disk_gb"] = disks
+    else:
+        updated.pop("user_disk_gb", None)
     if user_os:
         updated["user_os"] = user_os
     else:

@@ -83,6 +83,10 @@ def info(msg):
     print(f"[labctl] {msg}")
 
 
+MAX_DISK_GB = 2048
+DEFAULT_DISK_GB = 30
+
+
 class ConfigError(ValueError):
     """config ไม่ผ่านการตรวจสอบ — CLI แปลงเป็น die(), ฝั่ง API แปลงเป็น HTTP 400"""
 
@@ -115,6 +119,12 @@ def validate_config(cfg):
             raise ConfigError(f"user_os อ้างถึง '{u}' ที่ไม่อยู่ใน users")
         if osname not in SUPPORTED_OS:
             raise ConfigError(f"os '{osname}' ของ {u} ไม่รองรับ — เลือกจาก: {', '.join(SUPPORTED_OS)}")
+    # ขนาด disk รายเครื่อง (เพิ่มทีหลังจากหน้า lab)
+    for u, gb in (cfg.get("user_disk_gb") or {}).items():
+        if u not in cfg["users"]:
+            raise ConfigError(f"user_disk_gb อ้างถึง '{u}' ที่ไม่อยู่ใน users")
+        if not isinstance(gb, int) or not 8 <= gb <= MAX_DISK_GB:
+            raise ConfigError(f"disk ของ {u} ต้องเป็นจำนวนเต็ม 8-{MAX_DISK_GB} GB")
     return cfg
 
 
@@ -290,6 +300,7 @@ def build_tfvars(cfg):
         "custom_is_windows": bool(cfg.get("custom_is_windows", False)),
         "use_spot": bool(cfg.get("use_spot", False)),
         "user_os": cfg.get("user_os") or {},
+        "user_disk_gb": cfg.get("user_disk_gb") or {},
     }
     bootstrap = cfg.get("bootstrap_script", "")
     if bootstrap:

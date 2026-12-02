@@ -104,3 +104,14 @@ variable "user_os" {
     error_message = "user_os มี OS ที่ไม่รองรับ"
   }
 }
+
+variable "user_disk_gb" {
+  description = "ขนาด disk (GB) รายเครื่อง — คนที่ไม่อยู่ใน map ใช้ root_volume_gb (ลดขนาดไม่ได้ เพิ่มได้อย่างเดียว)"
+  type        = map(number)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for v in values(var.user_disk_gb) : v >= 8 && v <= 2048])
+    error_message = "user_disk_gb ต้องอยู่ระหว่าง 8-2048 GB"
+  }
+}
