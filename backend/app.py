@@ -740,6 +740,7 @@ def api_lab_detail(lab_name: str):
             if not info["os"]:
                 info["os"] = next(iter(lab_info.values()))["os"]
             _attach_live_state(info["machines"], cfg or {})
+            _track_ip_changes(lab_name, info["machines"])
     return info
 
 
@@ -1068,6 +1069,59 @@ def api_add_users(lab_name: str, body: AddUsersBody):
     db.update_lab_config(lab_name, updated)
     job_id = jobs.enqueue("add_users", {**cfg, "_new_users": new})
     return {"job_id": job_id, "lab_name": lab_name, "users": new}
+
+
+def _track_ip_changes(lab_name, machines):
+    """เทียบ IP ปัจจุบันกับ IP ที่ผู้ใช้รับทราบล่าสุด (known_ips ใน config ของ lab)
+
+    IP สาธารณะของ EC2 เปลี่ยนทุกครั้งที่ stop/start (รวมการเปลี่ยนขนาดเครื่อง) — ผู้เรียนที่ถือ
+    handout หรือไฟล์ .rdp เก่าจะเข้าไม่ได้ จึงต้องเตือนจนกว่าผู้ใช้จะกดรับทราบ
+    เครื่องที่ยังไม่เคยจำ IP → จำค่าปัจจุบันไว้เฉย ๆ (ไม่เตือน)"""
+    row = db.get_lab(lab_name)
+    if not row or not row.get("config_json"):
+        return
+    stored = json.loads(row["config_json"])
+    known = dict(stored.get("known_ips") or {})
+    learned = False
+    for m in machines:
+        ip = m.get("public_ip")
+        if not ip:
+            continue          # ปิดเครื่องอยู่ — ยังไม่รู้ IP ใหม่ ไม่ต้องเทียบ
+        old = known.get(m["user"])
+        if old is None:
+            known[m["user"]] = ip
+            learned = True
+        elif old != ip:
+            m["ip_change"] = {"from": old, "to": ip}
+    if learned:
+        db.update_lab_config(lab_name, {**stored, "known_ips": known})
+
+
+class IpAckBody(BaseModel):
+    user: Optional[str] = None      # None = รับทราบทุกเครื่อง
+
+
+@app.post("/api/labs/{lab_name}/ip-ack")
+def api_ip_ack(lab_name: str, body: IpAckBody):
+    """รับทราบว่า IP เปลี่ยนแล้ว — จำ IP ปัจจุบันเป็นค่าใหม่ เลิกเตือน"""
+    row = db.get_lab(lab_name)
+    if not row or not row.get("config_json"):
+        raise HTTPException(404, f"ไม่พบ lab '{lab_name}'")
+    stored = json.loads(row["config_json"])
+    cfg = _find_config_for(lab_name) or {}
+    try:
+        outputs = jobs.tf_outputs_for(lab_name) or {}
+    except (jobs.JobFailure, ValueError, OSError) as e:
+        raise HTTPException(400, f"อ่านข้อมูลเครื่องไม่ได้: {e}")
+    machines = [{"user": u, "instance_id": v["instance_id"], "public_ip": v["public_ip"]}
+                for u, v in (outputs.get("lab_info") or {}).items()]
+    _attach_live_state(machines, cfg)
+    known = dict(stored.get("known_ips") or {})
+    for m in machines:
+        if m.get("public_ip") and (body.user is None or m["user"] == body.user):
+            known[m["user"]] = m["public_ip"]
+    db.update_lab_config(lab_name, {**stored, "known_ips": known})
+    return {"known_ips": known}
 
 
 def _attach_live_state(machines, cfg):

@@ -1564,6 +1564,13 @@ function Dashboard({ labName }) {
     } catch (e) { setErr(e.message); }
   }
 
+  async function ackIp(user) {
+    try {
+      await api(`/labs/${labName}/ip-ack`, { method: 'POST', body: JSON.stringify({ user }) });
+      load();
+    } catch (e) { setErr(e.message); }
+  }
+
   async function doRefresh() {
     try {
       const r = await api(`/labs/${labName}/refresh`, { method: 'POST' });
@@ -1635,6 +1642,35 @@ function Dashboard({ labName }) {
       ${isActive && msLeft !== null && msLeft > 0 && msLeft < 30 * 60000 && html`
         <div class="warn-box">lab นี้จะถูกลบอัตโนมัติใน ${Math.round(msLeft / 60000)} นาที — ถ้ายังใช้อยู่ ให้กด +1 ชม. ก่อน</div>`}
 
+      ${(() => {
+        const changed = lab.machines.filter(m => m.ip_change);
+        if (!changed.length) return null;
+        return html`
+          <section class="ip-alert" role="alert" aria-labelledby="ipa-title">
+            <div class="ip-alert-head">
+              <h2 id="ipa-title">IP เปลี่ยน ${changed.length} เครื่อง — คนที่ใช้ handout หรือไฟล์ .rdp เดิมจะเข้าไม่ได้</h2>
+              ${changed.length > 1 && html`<button class="btn ghost small" onClick=${() => ackIp(null)}>รับทราบทั้งหมด</button>`}
+            </div>
+            ${changed.map(m => html`
+              <div class="ip-alert-row" key=${m.user}>
+                <span class="who">${m.user}</span>
+                <span class="mono"><s>${m.ip_change.from}</s> → <b>${m.ip_change.to}</b></span>
+                <span class="hint">${m.ip_changed
+                  ? 'handout ยังเป็น IP เดิม — กด Refresh เพื่อสร้างใหม่'
+                  : 'handout อัปเดตแล้ว — ส่งไฟล์ใหม่ให้ผู้ใช้'}</span>
+                <span class="btn-row" style="gap:6px">
+                  ${m.ip_changed
+                    ? html`<button class="btn tiny" disabled=${busyJob} onClick=${doRefresh}>Refresh</button>`
+                    : m.handout_ready && html`<a class="btn tiny" href="/api/labs/${labName}/handouts/${m.user}.zip" download>
+                        <${Icon} name="download" />handout ใหม่</a>`}
+                  <button class="btn tiny" onClick=${() => copyText(`ip:${m.user}`, m.ip_change.to)}>
+                    ${copied[`ip:${m.user}`] ? 'คัดลอกแล้ว' : 'คัดลอก IP'}</button>
+                  <button class="btn tiny" onClick=${() => ackIp(m.user)}>รับทราบ</button>
+                </span>
+              </div>`)}
+          </section>`;
+      })()}
+
       <div class="desk-head">
         <h2>${lab.machines.length} เครื่อง</h2>
         ${isActive && lab.machines.length > 0 && html`<span class="muted" style="font-size:13px">
@@ -1672,7 +1708,8 @@ function Dashboard({ labName }) {
               </div>
               <div class="fine">
                 <div><span class="k">IP</span><span class="v" title=${m.ip_changed ? 'IP เปลี่ยนหลังเปิดเครื่องใหม่ — กด Refresh เพื่ออัปเดต handout' : ''}>
-                  ${m.public_ip || (off ? 'ไม่มี (ปิดอยู่)' : '—')}${m.ip_changed ? html` <span style="color:var(--warn)">• ใหม่</span>` : ''}</span>
+                  ${m.public_ip || (off ? 'ไม่มี (ปิดอยู่)' : '—')}${(m.ip_change || m.ip_changed)
+                    ? html` <span class="ip-new" title=${m.ip_change ? `เดิม ${m.ip_change.from}` : ''}>IP ใหม่</span>` : ''}</span>
                   ${m.public_ip ? html`<button class="btn tiny" aria-label="คัดลอก IP ของ ${m.user}"
                     style=${copied[m.user] ? 'color:var(--good); border-color:var(--good)' : ''}
                     onClick=${() => copyIp(m)}>${copied[m.user] ? 'คัดลอกแล้ว' : 'คัดลอก'}</button>` : html`<span></span>`}</div>

@@ -538,3 +538,24 @@ details[open] > summary::before { transform: rotate(90deg); }
   max-height: 96px; overflow-y: auto; font: 400 13px var(--sans);
 }
 .field-err { font: 500 13px var(--sans); color: var(--crit); margin-top: 8px; }
+
+/* ---------- IP changed alert — ผู้ใช้ที่ถือ handout เก่าเข้าเครื่องไม่ได้ ต้องเห็นทันที ---------- */
+.ip-alert {
+  margin: 18px 0 4px; border: 1px solid var(--warn-line); border-radius: var(--radius);
+  background: var(--warn-tint); padding: 14px 16px; animation: enter .25s var(--ease);
+}
+.ip-alert-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ip-alert-head h2 { font: 700 15px var(--sans); color: var(--warn); margin: 0; }
+.ip-alert-row {
+  display: grid; grid-template-columns: 110px auto minmax(0, 1fr) auto; gap: 12px; align-items: center;
+  padding: 10px 0 0; margin-top: 10px; border-top: 1px solid color-mix(in srgb, var(--warn-line) 40%, transparent);
+  font-size: 13.5px; color: var(--ink);
+}
+.ip-alert-row .who { font-weight: 700; }
+.ip-alert-row s { color: var(--ink-faint); }
+.ip-alert-row .hint { color: var(--ink-dim); font-size: 12.5px; }
+@media (max-width: 900px) { .ip-alert-row { grid-template-columns: 1fr; gap: 6px; } }
+.ip-new {
+  font: 600 11px var(--sans); color: var(--warn); background: var(--warn-tint);
+  border-radius: 4px; padding: 1px 6px; margin-left: 4px;
+}
